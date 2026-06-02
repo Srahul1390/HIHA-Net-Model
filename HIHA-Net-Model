@@ -1,0 +1,340 @@
+import os
+import time
+import shutil
+import pathlib
+import itertools
+import warnings
+from PIL import Image
+
+import cv2
+import numpy as np
+import pandas as pd
+import seaborn as sns
+import matplotlib.pyplot as plt
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import confusion_matrix, classification_report
+
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers, models, backend as K
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.preprocessing.image import ImageDataGenerator
+from tensorflow.keras.applications import ResNet50
+
+warnings.filterwarnings("ignore")
+sns.set_style('darkgrid')
+print('Modules successfully loaded.')
+
+# 2. DUAL-DATASET DISCOVERY & PIPELINE SETUPS
+# Update target flags depending on which benchmark dataset you are training 
+# Dataset 1: "/kaggle/input/cell-images-for-detecting-malaria/cell_images"
+# Dataset 2: "/kaggle/input/malaria-detection/Malaria Dataset"
+
+data_dir = '/kaggle/input/cell-images-for-detecting-malaria/cell_images'
+
+filepaths = []
+labels = []
+
+# Guard against nested directory artifacts (like 'cell_images' repeating)
+folds = os.listdir(data_dir)
+for fold in folds:
+    foldpath = os.path.join(data_dir, fold)
+    if not os.path.isdir(foldpath) or fold.lower() in ['cell_images', 'cell_images']:
+        continue
+    filelist = os.listdir(foldpath)
+    for file in filelist:
+        fpath = os.path.join(foldpath, file)
+        # Verify valid image extension extensions to block system artifacts
+        if file.lower().endswith(('.png', '.jpg', '.jpeg')):
+            filepaths.append(fpath)
+            labels.append(fold)
+
+# Concatenate discovered structures into one unified dataset tracking dataframe
+Fseries = pd.Series(filepaths, name='filepaths')
+Lseries = pd.Series(labels, name='labels')
+df = pd.concat([Fseries, Lseries], axis=1)
+
+# Generate exact Train, Validation, and Test dataframe partitions
+train_df, dummy_df = train_test_split(df, train_size=0.8, shuffle=True, random_state=123)
+valid_df, test_df = train_test_split(dummy_df, train_size=0.6, shuffle=True, random_state=123)
+
+print(f"Data Splitting Completed. Train: {len(train_df)} | Valid: {len(valid_df)} | Test: {len(test_df)}")
+
+# Pipeline Hyperparameters 
+batch_size = 32 # Optimized batch size variant
+img_size = (224, 224)
+channels = 3
+
+# Automated dynamic alignment of clean, custom testing batch size steps
+ts_length = len(test_df)
+test_batch_size = max(sorted([ts_length // n for n in range(1, ts_length + 1) if ts_length % n == 0 and ts_length / n <= 80]))
+test_steps = ts_length // test_batch_size
+
+def scalar(img):
+    return img
+
+# Initialize Image Generators
+tr_gen = ImageDataGenerator(preprocessing_function=scalar)
+ts_gen = ImageDataGenerator(preprocessing_function=scalar)
+
+train_gen = tr_gen.flow_from_dataframe(
+    train_df, x_col='filepaths', y_col='labels', target_size=img_size, 
+    class_mode='categorical', color_mode='rgb', shuffle=True, batch_size=batch_size
+)
+
+valid_gen = ts_gen.flow_from_dataframe(
+    valid_df, x_col='filepaths', y_col='labels', target_size=img_size, 
+    class_mode='categorical', color_mode='rgb', shuffle=True, batch_size=batch_size
+)
+
+test_gen = ts_gen.flow_from_dataframe(
+    test_df, x_col='filepaths', y_col='labels', target_size=img_size, 
+    class_mode='categorical', color_mode='rgb', shuffle=False, batch_size=test_batch_size
+)
+
+classes = list(train_gen.class_indices.keys())
+print(f"Target classes detected: {classes}")
+
+# 3. HIHA-NET CORE ATTENTION ARCHITECTURE LAYERS
+
+class PoolMixer(layers.Layer):
+    """ Multi-Pooling Channel Fusion Module """
+    def __init__(self, channels, init_p=3.0, **kwargs):
+        super(PoolMixer, self).__init__(**kwargs)
+        self.channels = channels
+        self.p = tf.Variable(initial_value=init_p, trainable=True, dtype=tf.float32, name="gem_exponent_p")
+        
+    def build(self, input_shape):
+        self.w_pool = layers.Dense(3, activation='softmax', use_bias=True, name="pool_logits")
+        self.mlp_1 = layers.Dense(self.channels // 4, activation='relu')
+        self.mlp_2 = layers.Dense(self.channels, activation='sigmoid')
+        super(PoolMixer, self).build(input_shape)
+
+    def call(self, inputs):
+        B = tf.shape(inputs)[0]
+        C = inputs.shape[-1]
+        
+        # Extract concurrent pooling parameters
+        g_avg = tf.reduce_mean(inputs, axis=[1, 2])
+        g_max = tf.reduce_max(inputs, axis=[1, 2])
+        inputs_clipped = tf.clip_by_value(inputs, 1e-6, 1e6)
+        g_gem = tf.pow(tf.reduce_mean(tf.pow(inputs_clipped, self.p), axis=[1, 2]), 1.0 / self.p)
+        
+        # Linear matrix combination re-weighting
+        s_c = tf.stack([g_avg, g_max, g_gem], axis=-1)
+        alpha = self.w_pool(s_c)
+        
+        m_c = (s_c[:, :, 0] * alpha[:, :, 0] + 
+               s_c[:, :, 1] * alpha[:, :, 1] + 
+               s_c[:, :, 2] * alpha[:, :, 2])
+        
+        z_c = self.mlp_2(self.mlp_1(m_c))
+        return inputs * tf.reshape(z_c, [B, 1, 1, C])
+
+
+class FrequencyAttention(layers.Layer):
+    """ Frequency Attention via 2D Spectral Space """
+    def __init__(self, channels, **kwargs):
+        super(FrequencyAttention, self).__init__(**kwargs)
+        self.channels = channels
+
+    def build(self, input_shape):
+        self.mlp_1 = layers.Dense(self.channels // 4, activation='relu')
+        self.mlp_2 = layers.Dense(self.channels, activation='sigmoid')
+        super(FrequencyAttention, self).build(input_shape)
+
+    def call(self, inputs):
+        B = tf.shape(inputs)[0]
+        C = inputs.shape[-1]
+        
+        # 2D Fast Fourier Transform calculation over transposed matrices
+        x_complex = tf.cast(inputs, tf.complex64)
+        x_transposed = tf.transpose(x_complex, perm=[0, 3, 1, 2])
+        fft_2d = tf.signal.fft2d(x_transposed)
+        
+        # Calculate real value magnitude distributions
+        magnitude_spectrum = tf.abs(fft_2d)
+        d_c = tf.reduce_mean(magnitude_spectrum, axis=[2, 3])
+        
+        z_freq = self.mlp_2(self.mlp_1(d_c))
+        return inputs * tf.reshape(z_freq, [B, 1, 1, C])
+
+
+class CoordinateAttention(layers.Layer):
+    """ Coordinate Attention for Directional Saliency """
+    def __init__(self, channels, reduction=16, **kwargs):
+        super(CoordinateAttention, self).__init__(**kwargs)
+        self.channels = channels
+        self.reduction = reduction
+
+    def build(self, input_shape):
+        self.inter_channels = max(8, self.channels // self.reduction)
+        self.conv_1x1 = layers.Conv2D(self.inter_channels, kernel_size=1, use_bias=False)
+        self.bn = layers.BatchNormalization()
+        self.conv_h = layers.Conv2D(self.channels, kernel_size=1, activation='sigmoid')
+        self.conv_w = layers.Conv2D(self.channels, kernel_size=1, activation='sigmoid')
+        super(CoordinateAttention, self).build(input_shape)
+
+    def call(self, inputs):
+        B = tf.shape(inputs)[0]
+        H = tf.shape(inputs)[1]
+        W = tf.shape(inputs)[2]
+        
+        # Decompose orthogonal context pools
+        h_pool = tf.reduce_mean(inputs, axis=2, keepdims=True)
+        w_pool = tf.reduce_mean(inputs, axis=1, keepdims=True)
+        w_pool_t = tf.transpose(w_pool, perm=[0, 2, 1, 3])
+        
+        concat = tf.concat([h_pool, w_pool_t], axis=1) 
+        f = tf.nn.relu(self.bn(self.conv_1x1(concat)))
+        
+        f_h, f_w = tf.split(f, [H, W], axis=1)
+        f_w_t = tf.transpose(f_w, perm=[0, 2, 1, 3])
+        
+        return inputs * self.conv_h(f_h) * self.conv_w(f_w_t)
+
+
+class MultiScaleDilatedSpatialAttention(layers.Layer):
+    """ Context Aggregation Module (MS-DSA) """
+    def __init__(self, **kwargs):
+        super(MultiScaleDilatedSpatialAttention, self).__init__(**kwargs)
+
+    def build(self, input_shape):
+        self.dw_conv_d1 = layers.DepthwiseConv2D(kernel_size=3, padding='same', dilation_rate=1, use_bias=False)
+        self.dw_conv_d2 = layers.DepthwiseConv2D(kernel_size=3, padding='same', dilation_rate=2, use_bias=False)
+        self.dw_conv_d4 = layers.DepthwiseConv2D(kernel_size=3, padding='same', dilation_rate=4, use_bias=False)
+        self.spatial_proj = layers.Conv2D(1, kernel_size=1, padding='same', activation='sigmoid')
+        super(MultiScaleDilatedSpatialAttention, self).build(input_shape)
+
+    def call(self, inputs):
+        s_avg = tf.reduce_mean(inputs, axis=-1, keepdims=True)
+        s_max = tf.reduce_max(inputs, axis=-1, keepdims=True)
+        s_desc = tf.concat([s_avg, s_max], axis=-1)
+        
+        u1 = self.dw_conv_d1(s_desc)
+        u2 = self.dw_conv_d2(s_desc)
+        u4 = self.dw_conv_d4(s_desc)
+        
+        f_fused = (u1 + u2 + u4) / 3.0
+        return inputs * self.spatial_proj(f_fused) 
+
+
+class HIHABlock(layers.Layer):
+    """ Structural integration layer coordinating channel refinement pathways """
+    def __init__(self, channels, **kwargs):
+        super(HIHABlock, self).__init__(**kwargs)
+        self.pool_mixer = PoolMixer(channels)
+        self.freq_attn = FrequencyAttention(channels)
+        self.coord_attn = CoordinateAttention(channels)
+        self.ms_dsa = MultiScaleDilatedSpatialAttention()
+
+    def call(self, inputs):
+        x_ch = (self.pool_mixer(inputs) + self.freq_attn(inputs) + self.coord_attn(inputs)) / 3.0
+        return self.ms_dsa(x_ch)
+
+# =========================================================================
+# 4. HIHA-NET ASSEMBLY & MODEL COMPILATION
+# =========================================================================
+
+def build_hiha_net(input_shape=(224, 224, 3), num_classes=2):
+    inputs = layers.Input(shape=input_shape)
+    # Built upon a ResNet50 framework base backbone architecture configuration
+    base_resnet = ResNet50(include_top=False, weights='imagenet', input_tensor=inputs)
+    
+    # Extract structural endpoint activations across target block stages
+    s1 = base_resnet.get_layer("conv2_block3_out").output # (56, 56, 256)
+    s2 = base_resnet.get_layer("conv3_block4_out").output # (28, 28, 512) 
+    s3 = base_resnet.get_layer("conv4_block6_out").output # (14, 14, 1024)
+    s4 = base_resnet.get_layer("conv5_block3_out").output # (7, 7, 2048) 
+    
+    # Interweave specific hierarchical configurations sequentially
+    x1 = HIHABlock(channels=256, name="hiha_block_stage1")(s1) 
+    x2 = HIHABlock(channels=512, name="hiha_block_stage2")(s2) 
+    x3 = HIHABlock(channels=1024, name="hiha_block_stage3")(s3) 
+    x4 = HIHABlock(channels=2048, name="hiha_block_stage4")(s4) 
+    
+    # Core Regulated Classification Head Structure
+    g = layers.GlobalAveragePooling2D(name="global_average_pool")(x4) 
+    h = layers.Dense(512, activation='relu', name="head_dense_512")(g)
+    h_drop = layers.Dropout(0.5, name="head_dropout")(h)
+    
+    # Map directly to match your original input categorical classes count setup
+    outputs = layers.Dense(num_classes, activation='softmax', name="prediction_layer")(h_drop)
+    
+    return models.Model(inputs=inputs, outputs=outputs, name="HIHA-Net")
+
+# Instantiate architecture and map optimized validation compilation metrics
+model = build_hiha_net(input_shape=(224, 224, 3), num_classes=len(classes))
+model.compile(
+    optimizer=Adam(learning_rate=0.0001), # Top Parameter Strategy 
+    loss='categorical_crossentropy', 
+    metrics=['accuracy']
+)
+
+# 5. EXECUTION LOOP: TRAINING (70 EPOCHS)
+epochs = 70 
+
+print(f"\n[Execution Initialization]: Beginning training run for {epochs} epochs...")
+start_time = time.time()
+
+history = model.fit(
+    x=train_gen,
+    epochs=epochs,
+    validation_data=valid_gen,
+    shuffle=False, # Consistently tracked baseline settings 
+    verbose=1
+)
+
+total_time = (time.time() - start_time) / 3600.0
+print(f"\n[Run Completed]: Execution finalized in {total_time:.2f} hours.")
+
+# 6. EVALUATION PLOTS, CONFUSION MATRIX & CLINICAL REPORTS
+# Learning Metric History Curves Visualization
+acc = history.history['accuracy']
+val_acc = history.history['val_accuracy']
+loss = history.history['loss']
+val_loss = history.history['val_loss']
+Epochs = [i + 1 for i in range(len(acc))]
+
+plt.figure(figsize=(20, 8))
+# Loss Charts Plots
+plt.subplot(1, 2, 1)
+plt.plot(Epochs, loss, 'r', label='Training Loss')
+plt.plot(Epochs, val_loss, 'g', label='Validation Loss')
+plt.title('Training and Validation Loss Optimization History')
+plt.xlabel('Epochs Number')
+plt.ylabel('Loss Value')
+plt.legend()
+
+# Accuracy Charts Plots
+plt.subplot(1, 2, 2)
+plt.plot(Epochs, acc, 'r', label='Training Accuracy')
+plt.plot(Epochs, val_acc, 'g', label='Validation Accuracy')
+plt.title('Training and Validation Accuracy Optimization History')
+plt.xlabel('Epochs Number')
+plt.ylabel('Accuracy Percentage')
+plt.legend()
+plt.show()
+
+# Production Evaluation, Inferences and Predictions
+print("\n[Inferencing]: Processing test dataset configurations...")
+preds = model.predict(test_gen, steps=test_steps, verbose=1)
+target_preds = np.argmax(preds, axis=1)
+true_labels = test_gen.classes
+
+# Confusion Matrix Mapping
+cm = confusion_matrix(true_labels, target_preds)
+
+plt.figure(figsize=(8, 8))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', cbar=False,
+            xticklabels=classes, yticklabels=classes, annot_kws={"size": 14})
+plt.xlabel('Predicted Label Index', fontsize=12)
+plt.ylabel('True Label Index', fontsize=12)
+plt.title('Final HIHA-Net Test Confusion Matrix Target Result', fontsize=14)
+plt.show()
+
+# Classification Report
+print("\n" + "="*60 + "\n\tFORMAL CLINICAL CLASSIFICATION REPORT\n" + "="*60)
+print(classification_report(true_labels, target_preds, target_names=classes, digits=4))
+print("="*60)
